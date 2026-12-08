@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"golang.org/x/exp/slices"
 	"leguru.net/m/v2/graph"
@@ -26,6 +27,8 @@ type SocketServer struct {
 	listnerClosed func(*SocketServer)
 	network       *graph.Network
 	hasShutdown   bool
+	// firstReplyHold: OTA UDP force mode, see firstReplyDelayer
+	firstReplyHold time.Duration
 }
 
 func (s *SocketServer) connectionFactory(remotePort int) ConnectionPathBridgeDriver {
@@ -67,7 +70,7 @@ func (s *SocketServer) ListenAndServe(serialProxy *ConnectedPath2Serial, remoteP
 		logger.WithFields(logger.Fields{"nodeId": utils.FmtNodeId(int64(s.Address)), "address": s.listenAddress, "active": len(s.Clients)}).Debug("ServerSocket.ListenAndServe: connection accepted")
 
 		driver := s.connectionFactory(remotePort)
-		client, err := NewConnectionPathBridge(socket, serialProxy, s.network, s.Address, remotePort, driver, s.ClientClosedCb)
+		client, err := NewConnectionPathBridge(socket, serialProxy, s.network, s.Address, remotePort, driver, s.ClientClosedCb, s.firstReplyHold)
 		if err == nil {
 			s.Clients = append(s.Clients, client)
 		} else {
@@ -106,6 +109,9 @@ func NewSocketServer(serialProxy *ConnectedPath2Serial, network *graph.Network, 
 	}
 
 	server := SocketServer{Address: address, network: network, listnerClosed: listenerClosed}
+	if config.RemotePort == fixedOtaRemotePort && NormalizeOtaUdpMode(config.OtaUdpMode) == OtaUdpModeForce {
+		server.firstReplyHold = otaFirstReplyHold
+	}
 	server.listenAddress = fmt.Sprintf("%s:%d", bindAddress, bindPort)
 	listener, err := net.Listen("tcp4", server.listenAddress)
 	if err != nil {

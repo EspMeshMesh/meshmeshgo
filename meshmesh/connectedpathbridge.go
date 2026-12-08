@@ -34,6 +34,7 @@ type ConnectionPathBridge struct {
 	timeout         time.Time
 	clientClosed    func(client *ConnectionPathBridge)
 	driver          ConnectionPathBridgeDriver
+	replyDelayer    *firstReplyDelayer
 }
 
 // Called when the serial data is available
@@ -44,6 +45,14 @@ func (c *ConnectionPathBridge) serialDataAvailable(data []byte) {
 		"len":    len(data),
 		"data":   utils.EncodeToHexEllipsis(data, 10),
 	}).Trace("SE-->HA")
+	if c.replyDelayer != nil {
+		c.replyDelayer.deviceData(append([]byte(nil), data...))
+		return
+	}
+	c.writeSocket(data)
+}
+
+func (c *ConnectionPathBridge) writeSocket(data []byte) {
 	n, err := c.socket.Write(data)
 	if err != nil || n < len(data) {
 		logger.WithFields(logger.Fields{"handle": c.connectedPath.handle, "err": err}).Error("serialDataAvailable error")
@@ -53,6 +62,9 @@ func (c *ConnectionPathBridge) serialDataAvailable(data []byte) {
 // Close the bridge a prepare to dispose
 func (c *ConnectionPathBridge) close() {
 	c.socketOpen = false
+	if c.replyDelayer != nil {
+		c.replyDelayer.stop()
+	}
 	// Close the socket
 	c.socket.Close()
 	// Wait for the readFromSocketRoutine to finish
@@ -135,6 +147,9 @@ func (c *ConnectionPathBridge) readFromSocketRoutine() {
 		}
 
 		if n > 0 {
+			if c.replyDelayer != nil {
+				c.replyDelayer.clientData()
+			}
 			switch c.connectedPath.connState {
 			case connPathConnectionStateHandshakeStarted:
 				// FIXME check for if buffer grown outside limits
@@ -181,7 +196,9 @@ func (c *ConnectionPathBridge) checkTimeoutRoutine() {
 	logger.Debug("ConnectionPathBridge.checkTimeoutRoutine exited")
 }
 
-func NewConnectionPathBridge(socket net.Conn, serialProxy *ConnectedPath2Serial, network *graph.Network, addr MeshNodeId, port int, driver ConnectionPathBridgeDriver, closedCb func(*ConnectionPathBridge)) (*ConnectionPathBridge, error) {
+// firstReplyHold > 0 delays the first device bytes until that long after the
+// client's first byte (OTA UDP force mode); 0 disables it.
+func NewConnectionPathBridge(socket net.Conn, serialProxy *ConnectedPath2Serial, network *graph.Network, addr MeshNodeId, port int, driver ConnectionPathBridgeDriver, closedCb func(*ConnectionPathBridge), firstReplyHold time.Duration) (*ConnectionPathBridge, error) {
 	if !serialProxy.IsSerialConnected() {
 		return nil, errors.New("serial is not open")
 	}
@@ -196,6 +213,10 @@ func NewConnectionPathBridge(socket net.Conn, serialProxy *ConnectedPath2Serial,
 		clientClosed:  closedCb,
 		Stats:         _allStats.Stats(addr),
 		driver:        driver,
+	}
+
+	if firstReplyHold > 0 {
+		conn.replyDelayer = newFirstReplyDelayer(firstReplyHold, conn.writeSocket)
 	}
 
 	conn.connectedPath.SetSerialDataAvailableCallback(conn.serialDataAvailable)

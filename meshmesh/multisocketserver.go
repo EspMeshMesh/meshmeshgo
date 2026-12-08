@@ -1,6 +1,8 @@
 package meshmesh
 
 import (
+	"sync"
+
 	"github.com/charmbracelet/log"
 	"golang.org/x/exp/slices"
 	"leguru.net/m/v2/graph"
@@ -17,6 +19,7 @@ func (m *MultiSocketServer) PrintStats() {
 }
 
 func (m *MultiSocketServer) ShutdownServer(addr MeshNodeId) {
+	m.closeUdpOtaProxy(addr)
 	for _, server := range m.Servers {
 		if server.Address == addr {
 			server.ShutDown()
@@ -66,7 +69,56 @@ func (m *MultiSocketServer) createApiAndOtaServers(nodeId MeshNodeId, network *g
 		log.Error(err)
 	} else {
 		m.Servers = append(m.Servers, serverOta)
+		m.startUdpOtaProxy(nodeId, serverOta.GetListenAddress(), network)
 	}
+}
+
+// startUdpOtaProxy listens for the ESPHome OTA UDP data phase next to the TCP OTA server.
+func (m *MultiSocketServer) startUdpOtaProxy(nodeId MeshNodeId, listenAddress string, network *graph.Network) {
+	if NormalizeOtaUdpMode(m.config.OtaUdpMode) == OtaUdpModeOff || m.serialProxy == nil {
+		return
+	}
+	m.closeUdpOtaProxy(nodeId)
+	guard := otaUdpGuardMs(m.config.OtaUdpGuardMs, m.serialProxy.IsEsp8266())
+	sender := &serialMultipathSender{serial: m.serialProxy.serial, guardMs: guard}
+	proxy, err := NewUdpOtaProxy(nodeId, listenAddress, sender, meshPathFn(network))
+	if err != nil {
+		logger.WithFields(logger.Fields{"node": utils.FmtNodeId(int64(nodeId)), "err": err}).Error("Can't start the OTA UDP proxy")
+		return
+	}
+	m.udpProxiesLock.Lock()
+	m.udpProxies[nodeId] = proxy
+	m.udpProxiesLock.Unlock()
+}
+
+func (m *MultiSocketServer) closeUdpOtaProxy(nodeId MeshNodeId) {
+	m.udpProxiesLock.Lock()
+	proxy, ok := m.udpProxies[nodeId]
+	delete(m.udpProxies, nodeId)
+	m.udpProxiesLock.Unlock()
+	if ok {
+		proxy.Close()
+	}
+}
+
+// handleMultipathRecv dispatches CMD_MULTIPATH_RECV frames to the node's OTA UDP proxy.
+func (m *MultiSocketServer) handleMultipathRecv(data any) {
+	r, ok := data.(MultiPathRecvApiReply)
+	if !ok {
+		return
+	}
+	if r.Port != meshOtaUdpPort {
+		logger.WithFields(logger.Fields{"from": utils.FmtNodeId(int64(r.Source)), "port": r.Port}).Debug("multipath recv on unhandled port")
+		return
+	}
+	m.udpProxiesLock.Lock()
+	proxy := m.udpProxies[r.Source]
+	m.udpProxiesLock.Unlock()
+	if proxy == nil {
+		logger.WithFields(logger.Fields{"from": utils.FmtNodeId(int64(r.Source))}).Debug("OTA UDP reply for a node without proxy")
+		return
+	}
+	proxy.HandleMeshReply(&r)
 }
 
 func (m *MultiSocketServer) networkChanged(network *graph.Network, noBackup bool) {
@@ -100,6 +152,10 @@ func (m *MultiSocketServer) networkChanged(network *graph.Network, noBackup bool
 }
 
 type ServerApiConfig struct {
+	// OtaUdpMode: force (default), auto or off. See udpotaproxy.go.
+	OtaUdpMode string
+	// OtaUdpGuardMs: serial guard time after each OTA UDP datagram, 0 = 5 ms ESP32 / 20 ms ESP8266 coordinator.
+	OtaUdpGuardMs   int
 	BindAddress     string
 	BindPort        int
 	RemotePort      int
@@ -114,15 +170,22 @@ type MultiSocketServer struct {
 	mainNetwork     *graph.Network
 	config          ServerApiConfig
 	Servers         []*SocketServer
+	udpProxies      map[MeshNodeId]*UdpOtaProxy
+	udpProxiesLock  sync.Mutex
 }
 
 func NewMultiSocketServer(serialProxy *ConnectedPath2Serial, config ServerApiConfig) *MultiSocketServer {
 	_allStats = NewEspApiStats()
-	multisrv := MultiSocketServer{serialProxy: serialProxy, espApiStats: _allStats, config: config}
+	config.OtaUdpMode = NormalizeOtaUdpMode(config.OtaUdpMode)
+	multisrv := &MultiSocketServer{serialProxy: serialProxy, espApiStats: _allStats, config: config, udpProxies: map[MeshNodeId]*UdpOtaProxy{}}
 	serialProxy.ClearConnections()
+	if config.OtaUdpMode != OtaUdpModeOff {
+		serialProxy.serial.AddFrameReceivedCallback(multipathRecvApiReply, 0, multisrv.handleMultipathRecv)
+	}
+	logger.WithFields(logger.Fields{"mode": config.OtaUdpMode, "guardMs": otaUdpGuardMs(config.OtaUdpGuardMs, serialProxy.IsEsp8266())}).Info("ESPHome OTA UDP data phase")
 
 	multisrv.mainNetwork = graph.GetMainNetwork()
 	multisrv.mainNetwork.AddNetworkChangedCallback(multisrv.networkChanged)
 	multisrv.networkChanged(multisrv.mainNetwork, false)
-	return &multisrv
+	return multisrv
 }
