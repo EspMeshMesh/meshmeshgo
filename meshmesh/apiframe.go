@@ -288,6 +288,42 @@ type MultiPathRequest struct {
 	Payload []byte     `struct:"[]byte"`
 }
 
+// multipathRecvApiReply is the coordinator -> host CMD_MULTIPATH_RECV frame
+// (espmeshmesh >= 1.8.0): a multipath packet received by the coordinator on a
+// port it forwards to serial (0xA7, ESPHome OTA UDP data phase).
+// 77 SSSSSSSS PPPP LL path(LL * u32 LE, reply order) payload
+const multipathRecvApiReply uint8 = 0x77
+
+type MultiPathRecvApiReply struct {
+	Id      uint8
+	Source  MeshNodeId
+	Port    uint16
+	PathLen uint8
+	Path    []uint32
+	Payload []byte
+}
+
+func decodeMultiPathRecv(data []byte) (MultiPathRecvApiReply, error) {
+	v := MultiPathRecvApiReply{}
+	if len(data) < 8 || data[0] != multipathRecvApiReply {
+		return v, errors.New("invalid multipath recv frame")
+	}
+	v.Id = data[0]
+	v.Source = MeshNodeId(binary.LittleEndian.Uint32(data[1:5]))
+	v.Port = binary.LittleEndian.Uint16(data[5:7])
+	v.PathLen = data[7]
+	hdr := 8 + 4*int(v.PathLen)
+	if len(data) < hdr {
+		return v, errors.New("truncated multipath recv frame")
+	}
+	v.Path = make([]uint32, v.PathLen)
+	for i := range v.Path {
+		v.Path[i] = binary.LittleEndian.Uint32(data[8+4*i:])
+	}
+	v.Payload = append([]byte(nil), data[hdr:]...)
+	return v, nil
+}
+
 const meshmeshProtocolConnectedPath uint8 = 7
 
 const connectedPathApiRequest uint8 = 122
@@ -645,6 +681,8 @@ func (frame *ApiFrame) Decode() (any, error) {
 			return nil, err
 		}
 		return &v, nil
+	case multipathRecvApiReply:
+		return decodeMultiPathRecv(frame.data)
 	case connectedPathApiReply:
 		v := ConnectedPathApiReply{}
 		restruct.Unpack(frame.data, binary.LittleEndian, &v)
