@@ -244,6 +244,10 @@ type SetEntityStateApiReply struct {
 
 const logEventApiReply uint8 = 57
 
+// errorApiReply (CMD_ERROR_REP) is returned when the coordinator does not handle a request.
+// Payload is the rejected request starting at data[1].
+const errorApiReply uint8 = 0x7F
+
 type LogEventApiReply struct {
 	Id    uint8      `struct:"uint8"`
 	Level uint16     `struct:"uint16"`

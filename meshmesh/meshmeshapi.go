@@ -21,14 +21,16 @@ import (
 const defaultSessionMaxTimeoutMs = 500
 const maxSerialInputBuffer = 8192
 
-// Opening many USB-UART adapters toggles DTR/RTS and resets the ESP32.
-// Drain boot junk, then retry the first handshake without reopening the port
-// (reopen would pulse DTR/RTS again and restart the boot loop).
+// Opening many USB-UART adapters toggles DTR/RTS and resets the ESP32 via the
+// auto-reset capacitors. Avoid asserting those lines on open, drain boot junk
+// until the UART is truly idle (boot/brownout gaps can be hundreds of ms), then
+// retry init commands on the same connection — reopening would pulse DTR/RTS.
 const (
-	serialBootDrainMaxWait = 2 * time.Second
-	serialBootIdleTime     = 150 * time.Millisecond
-	serialInitMaxAttempts  = 5
-	serialInitRetryWait    = 300 * time.Millisecond
+	serialBootDrainMaxWait = 15 * time.Second
+	serialBootIdleTime     = 800 * time.Millisecond
+	serialInitMaxAttempts  = 10
+	serialInitRetryWait    = 200 * time.Millisecond
+	serialInitTimeoutMs    = int64(1500)
 )
 
 type serialDrainer interface {
@@ -42,13 +44,22 @@ func drainUntilIdle(port serialDrainer, maxWait, idle time.Duration) int {
 		return 0
 	}
 
-	deadline := time.Now().Add(maxWait)
+	hardDeadline := time.Now().Add(maxWait)
 	lastData := time.Now()
 	buf := make([]byte, 512)
 	drained := 0
 
-	_ = port.SetReadTimeout(idle)
-	for time.Now().Before(deadline) {
+	// Use a slice of the idle window so we notice silence promptly, but only
+	// treat the port as idle after a full idle period with no bytes.
+	readTimeout := idle / 4
+	if readTimeout < 50*time.Millisecond {
+		readTimeout = 50 * time.Millisecond
+	}
+	_ = port.SetReadTimeout(readTimeout)
+	for {
+		if time.Now().After(hardDeadline) {
+			break
+		}
 		n, err := port.Read(buf)
 		if err != nil {
 			break
@@ -56,6 +67,8 @@ func drainUntilIdle(port serialDrainer, maxWait, idle time.Duration) int {
 		if n > 0 {
 			drained += n
 			lastData = time.Now()
+			// Boot/brownout loops can run for seconds; keep waiting for silence
+			// until the hard deadline rather than giving up mid-stream.
 			continue
 		}
 		if time.Since(lastData) >= idle {
@@ -191,6 +204,19 @@ func (serialConn *SerialConnection) ReadFrame(buffer []byte) {
 				logger.Log().Error("Can't decode incoming log packet 2/2")
 			}
 			logger.Log().WithFields(logrus.Fields{"from": lo.From}).Debug(lo.Line)
+		}
+	case errorApiReply:
+		// Coordinator rejected the request. Fail the waiter immediately instead of
+		// waiting for MaxTimeoutMs on a reply type that will never arrive.
+		rejected := byte(0)
+		if len(frame.data) > 1 {
+			rejected = frame.data[1]
+		}
+		logger.Log().WithField("rejectedCmd", fmt.Sprintf("0x%02X", rejected)).Warn("SerialConnection: received CMD_ERROR_REP")
+		if serialConn.session != nil && serialConn.session.WaitReply1 > 0 {
+			serialConn.session.Reply = nil
+			serialConn.session.Wait.Done()
+			serialConn.session = nil
 		}
 	default:
 		// Handle session pacekts next
@@ -542,23 +568,15 @@ func (serialConn *SerialConnection) pulseReset() error {
 	return nil
 }
 
-func (serialConn *SerialConnection) releaseResetLines() {
-	if serialConn.port == nil {
-		return
-	}
-	if err := serialConn.port.SetRTS(false); err != nil {
-		logger.Log().WithError(err).Debug("SerialConnection.openPort: SetRTS(false) failed")
-	}
-	if err := serialConn.port.SetDTR(false); err != nil {
-		logger.Log().WithError(err).Debug("SerialConnection.openPort: SetDTR(false) failed")
-	}
+func (serialConn *SerialConnection) sendInitCommand(cmd any) (any, error) {
+	return serialConn.SendReceiveApiProtTimeout(cmd, DirectProtocol, 0, nil, serialInitTimeoutMs)
 }
 
 func (serialConn *SerialConnection) handshakeEcho() error {
 	attempt := 0
 	return retryInitCommand(serialInitMaxAttempts, serialInitRetryWait, func() error {
 		attempt++
-		reply, err := serialConn.SendReceiveApi(EchoApiRequest{Echo: "CIAO"})
+		reply, err := serialConn.sendInitCommand(EchoApiRequest{Echo: "CIAO"})
 		if err != nil {
 			logger.Log().WithError(err).WithField("attempt", attempt).Warn("SerialConnection.openPort: echo handshake failed")
 			return err
@@ -585,6 +603,30 @@ func (serialConn *SerialConnection) handshakeEcho() error {
 	})
 }
 
+func (serialConn *SerialConnection) initCommandWithRetry(name string, cmd any, check func(any) error) (any, error) {
+	var reply any
+	attempt := 0
+	err := retryInitCommand(serialInitMaxAttempts, serialInitRetryWait, func() error {
+		attempt++
+		var err error
+		reply, err = serialConn.sendInitCommand(cmd)
+		if err != nil {
+			logger.Log().WithError(err).WithFields(logrus.Fields{"attempt": attempt, "cmd": name}).Warn("SerialConnection.openPort: init command failed")
+			return err
+		}
+		if err := check(reply); err != nil {
+			logger.Log().WithError(err).WithFields(logrus.Fields{"attempt": attempt, "cmd": name}).Warn("SerialConnection.openPort: init command failed")
+			return err
+		}
+		return nil
+	}, func() {
+		if serialConn.port != nil {
+			_ = serialConn.port.ResetInputBuffer()
+		}
+	})
+	return reply, err
+}
+
 func (serialConn *SerialConnection) openPort() error {
 	if serialConn.isPortOpen {
 		logger.Log().Info("SerialConnection.openPort: port already open")
@@ -593,6 +635,11 @@ func (serialConn *SerialConnection) openPort() error {
 
 	var err error
 	mode := &serial.Mode{BaudRate: serialConn.baudRate}
+	if !serialConn.pulseResetOnOpen {
+		// Default Open() asserts DTR/RTS. Changing them afterward still pulses EN
+		// through the auto-reset capacitors and restarts boot + brownout loops.
+		mode.InitialStatusBits = &serial.ModemOutputBits{DTR: false, RTS: false}
+	}
 	serialConn.port, err = serial.Open(serialConn.portName, mode)
 	if err != nil {
 		return err
@@ -603,15 +650,15 @@ func (serialConn *SerialConnection) openPort() error {
 		if err := serialConn.pulseReset(); err != nil {
 			logger.Log().WithError(err).Warn("SerialConnection.openPort: pulse reset failed")
 		}
-	} else {
-		// Leave the chip in run mode. Open() often asserts DTR/RTS and resets ESP32.
-		serialConn.releaseResetLines()
 	}
 
-	drained := drainUntilIdle(serialConn.port, serialBootDrainMaxWait, serialBootIdleTime)
-	if drained > 0 {
-		logger.Log().WithField("bytes", drained).Info("SerialConnection.openPort: drained boot data after port open")
+	drainBoot := func(reason string) {
+		drained := drainUntilIdle(serialConn.port, serialBootDrainMaxWait, serialBootIdleTime)
+		if drained > 0 {
+			logger.Log().WithFields(logrus.Fields{"bytes": drained, "reason": reason}).Info("SerialConnection.openPort: drained boot data")
+		}
 	}
+	drainBoot("port open")
 
 	serialConn.isPortOpen = true
 
@@ -619,40 +666,79 @@ func (serialConn *SerialConnection) openPort() error {
 	go serialConn.Read()
 
 	if err := serialConn.handshakeEcho(); err != nil {
-		serialConn.closePort()
-		return err
+		// Device may already have been hung before open (no DTR/RTS edge). One
+		// controlled reset, then drain + handshake again on the same port.
+		if !serialConn.pulseResetOnOpen {
+			logger.Log().WithError(err).Warn("SerialConnection.openPort: echo failed without reset, pulsing reset once")
+			// Stop IO goroutines before reset so boot junk is drained, not parsed.
+			serialConn.isPortOpen = false
+			time.Sleep(120 * time.Millisecond)
+			if resetErr := serialConn.pulseReset(); resetErr != nil {
+				logger.Log().WithError(resetErr).Warn("SerialConnection.openPort: pulse reset failed")
+				if serialConn.port != nil {
+					_ = serialConn.port.Close()
+					serialConn.port = nil
+				}
+				return err
+			}
+			drainBoot("recovery reset")
+			serialConn.isPortOpen = true
+			go serialConn.Write()
+			go serialConn.Read()
+			if err2 := serialConn.handshakeEcho(); err2 != nil {
+				serialConn.closePort()
+				return err2
+			}
+		} else {
+			serialConn.closePort()
+			return err
+		}
 	}
 
-	reply2, err := serialConn.SendReceiveApi(NodeIdApiRequest{})
+	reply2, err := serialConn.initCommandWithRetry("NodeId", NodeIdApiRequest{}, func(reply any) error {
+		if _, ok := reply.(NodeIdApiReply); !ok {
+			return errors.New("invalid nodeid reply")
+		}
+		return nil
+	})
 	if err != nil {
 		serialConn.closePort()
 		return err
 	}
+	nodeid := reply2.(NodeIdApiReply)
 
-	nodeid, ok := reply2.(NodeIdApiReply)
-	if !ok {
-		serialConn.closePort()
-		return errors.New("invalid nodeid reply")
-	}
-
-	reply3, err := serialConn.SendReceiveApi(FirmRevApiRequest{})
-	if err != nil {
-		serialConn.closePort()
-		return err
-	}
-	firmrev, ok := reply3.(FirmRevApiReply)
-	if !ok {
-		serialConn.closePort()
-		return errors.New("invalid firmware reply")
+	// FirmRev is implemented in the ESPHome meshmesh component and can return
+	// CMD_ERROR_REP during early boot (handler not registered yet) or on some builds.
+	// Do not fail openPort solely because of that — NodeId is enough to be online.
+	firmrev := FirmRevApiReply{}
+	firmRevErr := retryInitCommand(3, serialInitRetryWait, func() error {
+		reply, err := serialConn.sendInitCommand(FirmRevApiRequest{})
+		if err != nil {
+			return err
+		}
+		fr, ok := reply.(FirmRevApiReply)
+		if !ok {
+			return errors.New("invalid firmware reply")
+		}
+		firmrev = fr
+		return nil
+	}, func() {
+		if serialConn.port != nil {
+			_ = serialConn.port.ResetInputBuffer()
+		}
+	})
+	if firmRevErr != nil {
+		logger.Log().WithError(firmRevErr).Warn("SerialConnection.openPort: FirmRev unavailable, continuing")
 	}
 
 	var nodeInfo *pb.NodeInfo
-	if utils.RevisionToInteger(utils.TruncateZeros(firmrev.Revision)) > 1004002 {
-		reply4, err := serialConn.SendReceiveApi(ProtoNodeInfoApiRequest{})
-		if err != nil {
-			logger.Log().WithError(err).Warn("SerialConnection.openPort: failed to send proto node info api request")
-		} else {
-			nodeInfo = reply4.(*pb.NodeInfo)
+	tryProto := firmRevErr != nil || utils.RevisionToInteger(utils.TruncateZeros(firmrev.Revision)) > 1004002
+	if tryProto {
+		reply4, protoErr := serialConn.SendReceiveApi(ProtoNodeInfoApiRequest{})
+		if protoErr != nil {
+			logger.Log().WithError(protoErr).Warn("SerialConnection.openPort: failed to send proto node info api request")
+		} else if info, ok := reply4.(*pb.NodeInfo); ok {
+			nodeInfo = info
 			logger.Log().WithFields(logrus.Fields{"friendlyName": nodeInfo.FriendlyName, "firmwareVersion": nodeInfo.FirmwareVersion}).Info("Node info received")
 			logger.Log().WithFields(logrus.Fields{"macAddress": nodeInfo.MacAddress, "platform": nodeInfo.Platform}).Info("Node info received")
 			logger.Log().WithFields(logrus.Fields{"board": nodeInfo.Board, "compileTime": nodeInfo.CompileTime}).Info("Node info received")

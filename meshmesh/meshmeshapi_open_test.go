@@ -79,8 +79,25 @@ func TestDrainUntilIdleReturnsQuicklyWhenIdle(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("drained %d bytes from idle port", n)
 	}
-	if elapsed > 400*time.Millisecond {
+	// Read timeout is clamped to at least 50ms; one empty read should settle.
+	if elapsed > 500*time.Millisecond {
 		t.Fatalf("idle drain took %s, want a short wait", elapsed)
+	}
+}
+
+func TestDrainUntilIdleKeepsGoingWhileDataArrives(t *testing.T) {
+	port := &fakeDrainer{idle: 5 * time.Millisecond}
+	go func() {
+		for i := 0; i < 5; i++ {
+			time.Sleep(30 * time.Millisecond)
+			port.mu.Lock()
+			port.rx = append(port.rx, byte('A'+i))
+			port.mu.Unlock()
+		}
+	}()
+	n := drainUntilIdle(port, 500*time.Millisecond, 80*time.Millisecond)
+	if n < 5 {
+		t.Fatalf("drained %d bytes, want at least the late boot bytes", n)
 	}
 }
 
