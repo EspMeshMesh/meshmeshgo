@@ -19,6 +19,15 @@ import (
 )
 
 const defaultSessionMaxTimeoutMs = 500
+
+// defaultSerialGuardTime is the pause after each fire-and-forget frame written to
+// the coordinator (a guard for its radio retransmissions). Sessions can ask for a
+// shorter one with SerialSession.GuardMs (UDP OTA data phase).
+const defaultSerialGuardTime = 50 * time.Millisecond
+
+// serialIdlePoll is how long the writer waits for new work when the queue is empty
+// or a reply is pending; QueueApiSession and replies wake it earlier.
+const serialIdlePoll = 50 * time.Millisecond
 const maxSerialInputBuffer = 8192
 
 // Opening many USB-UART adapters toggles DTR/RTS and resets the ESP32 via the
@@ -108,6 +117,24 @@ type SerialSession struct {
 	Wait         sync.WaitGroup
 	SentTime     time.Time
 	MaxTimeoutMs int64
+	// GuardMs overrides defaultSerialGuardTime after a fire-and-forget frame (0 = default).
+	GuardMs int
+	// OnWritten, if set, is called by the writer after the frame left the serial port
+	// (or was discarded because of a write error).
+	OnWritten func()
+}
+
+func (session *SerialSession) guardTime() time.Duration {
+	if session.GuardMs > 0 {
+		return time.Duration(session.GuardMs) * time.Millisecond
+	}
+	return defaultSerialGuardTime
+}
+
+func (session *SerialSession) written() {
+	if session.OnWritten != nil {
+		session.OnWritten()
+	}
 }
 
 func (session *SerialSession) IsAwaitable() bool {
@@ -156,6 +183,49 @@ type SerialConnection struct {
 	FrameReceivedCallback []FrameReceivedCallback
 	localNodeIdChangedCb  func(meshNodeId MeshNodeId, nodeInfo *pb.NodeInfo)
 	lastUseTime           time.Time
+	wake                  chan struct{}
+}
+
+// notifyWriter wakes the Write goroutine (new session queued or reply received).
+func (serialConn *SerialConnection) notifyWriter() {
+	if serialConn.wake == nil {
+		return
+	}
+	select {
+	case serialConn.wake <- struct{}{}:
+	default:
+	}
+}
+
+// waitWork sleeps up to d or until notifyWriter is called.
+func (serialConn *SerialConnection) waitWork(d time.Duration) {
+	if serialConn.wake == nil {
+		time.Sleep(d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-serialConn.wake:
+	case <-t.C:
+	}
+}
+
+// dispatchCallback hands an unsolicited frame to the registered callbacks.
+// Returns false if nobody wants it.
+func (serialConn *SerialConnection) dispatchCallback(frame *ApiFrame) bool {
+	for _, callback := range serialConn.FrameReceivedCallback {
+		if frame.AssertType(callback.FrameType, callback.FrameSubtype) {
+			decoded, err := frame.Decode()
+			if err != nil {
+				logger.Log().WithField("type", fmt.Sprintf("%02X", frame.data[0])).Error("Can't decode incoming packet for callback")
+			} else {
+				callback.Callback(decoded)
+			}
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -217,6 +287,7 @@ func (serialConn *SerialConnection) ReadFrame(buffer []byte) {
 			serialConn.session.Reply = nil
 			serialConn.session.Wait.Done()
 			serialConn.session = nil
+			serialConn.notifyWriter()
 		}
 	default:
 		// Handle session pacekts next
@@ -226,7 +297,10 @@ func (serialConn *SerialConnection) ReadFrame(buffer []byte) {
 					serialConn.session.Reply = frame
 					serialConn.session.Wait.Done()
 					serialConn.session = nil
-				} else {
+					serialConn.notifyWriter()
+				} else if !serialConn.dispatchCallback(frame) {
+					// Unsolicited frames (connectpath data, multipath recv) can arrive
+					// while a reply is pending: they go to their callbacks, not dropped.
 					logger.Log().WithFields(logrus.Fields{"Type": serialConn.session.WaitReply1, "Subtype": serialConn.session.WaitReply2}).Error("Serial reply assertion failed")
 				}
 			}
@@ -238,18 +312,9 @@ func (serialConn *SerialConnection) ReadFrame(buffer []byte) {
 					serialConn.DiscAssociateFn(&vv, serialConn)
 				}
 			} else {
-				for _, callback := range serialConn.FrameReceivedCallback {
-					if frame.AssertType(callback.FrameType, callback.FrameSubtype) {
-						decoded, err := frame.Decode()
-						if err != nil {
-							logger.Log().Error("Can't decode incoming connectedpath packet 1/2")
-						} else {
-							callback.Callback(decoded)
-						}
-						return
-					}
+				if !serialConn.dispatchCallback(frame) {
+					logger.Log().WithField("type", fmt.Sprintf("%02X", buffer[0])).Error("Unused packet received")
 				}
-				logger.Log().WithField("type", fmt.Sprintf("%02X", buffer[0])).Error("Unused packet received")
 			}
 		}
 	}
@@ -263,6 +328,7 @@ func (conn *SerialConnection) checkSessionTimeout() {
 				conn.session.Wait.Done()
 			}
 			conn.session = nil
+			conn.notifyWriter()
 		}
 	}
 }
@@ -374,68 +440,8 @@ func (serialConn *SerialConnection) Read() {
 
 func (serialConn *SerialConnection) Write() {
 	for serialConn.isPortOpen {
-		// If we are idle
-		if serialConn.session == nil {
-			// And there is not more work to do
-			if serialConn.Sessions.Len() == 0 {
-				// Sleep a time slot
-				time.Sleep(50 * time.Millisecond)
-			} else {
-				// We are idle but we have work to do...
-				serialConn.SessionsLock.Lock()
-				element := serialConn.Sessions.Front().Value
-				// Remove from sessions list
-				serialConn.Sessions.Remove(serialConn.Sessions.Front())
-				serialConn.SessionsLock.Unlock()
-
-				if element == nil {
-					// Ok we don't really need this
-					logger.Log().WithFields(logrus.Fields{"queue": serialConn.Sessions.Len()}).Error("got session with nil value")
-					// Sleep a time slot
-					time.Sleep(50 * time.Millisecond)
-				} else {
-					// Get next session and remove from list
-					session, ok := element.(*SerialSession)
-
-					if ok {
-						b := session.Request.Output()
-						level := logger.Log().GetLevel()
-						if level >= logrus.TraceLevel {
-							logger.Log().WithFields(logrus.Fields{"len": len(b), "data": hex.EncodeToString(b[0:min(len(b), 32)])}).Trace("To serial")
-						}
-
-						writed, err := serialConn.port.Write(b)
-
-						if err != nil {
-							logger.Log().WithField("err", err).Error("Write to serial port error")
-							break
-						}
-
-						if writed < len(b) {
-							logger.Log().WithFields(logrus.Fields{"sent": writed, "want": len(b)}).Error("Write to serial port incomplete")
-							break
-						}
-
-						if session.WaitReply1 > 0 {
-							// If we need a reply mark we as busy
-							serialConn.session = session
-						} else {
-							// Sleep a time slot beofre send next session
-							// Is a guard time for wifi retransmissions
-							time.Sleep(50 * time.Millisecond)
-						}
-					} else {
-						// Ok we don't really need this
-						logger.Log().WithFields(logrus.Fields{"queue": serialConn.Sessions.Len(), "val": element}).Error("interface conversion invalid")
-						// Sleep a time slot
-						time.Sleep(50 * time.Millisecond)
-					}
-				}
-
-			}
-		} else {
-			// We are busy Sleep a time slot before check again
-			time.Sleep(50 * time.Millisecond)
+		if !serialConn.writeNext() {
+			break
 		}
 	}
 
@@ -446,10 +452,68 @@ func (serialConn *SerialConnection) Write() {
 	logger.Log().Warn("SerialConnection.Write go routine terminated")
 }
 
+// writeNext runs one step of the writer: wait for work, or write the next queued
+// session and apply its guard time. Returns false on a serial write error.
+func (serialConn *SerialConnection) writeNext() bool {
+	if serialConn.session != nil {
+		// We are busy waiting for a reply: wait until it arrives or a time slot passes
+		serialConn.waitWork(serialIdlePoll)
+		return true
+	}
+
+	serialConn.SessionsLock.Lock()
+	if serialConn.Sessions.Len() == 0 {
+		serialConn.SessionsLock.Unlock()
+		// Idle and no more work to do: wait for new work or a time slot
+		serialConn.waitWork(serialIdlePoll)
+		return true
+	}
+	element := serialConn.Sessions.Front().Value
+	serialConn.Sessions.Remove(serialConn.Sessions.Front())
+	serialConn.SessionsLock.Unlock()
+
+	session, ok := element.(*SerialSession)
+	if !ok || session == nil {
+		logger.Log().WithFields(logrus.Fields{"queue": serialConn.Sessions.Len(), "val": element}).Error("got invalid session")
+		time.Sleep(serialIdlePoll)
+		return true
+	}
+
+	b := session.Request.Output()
+	level := logger.Log().GetLevel()
+	if level >= logrus.TraceLevel {
+		logger.Log().WithFields(logrus.Fields{"len": len(b), "data": hex.EncodeToString(b[0:min(len(b), 32)])}).Trace("To serial")
+	}
+
+	writed, err := serialConn.port.Write(b)
+	session.written()
+
+	if err != nil {
+		logger.Log().WithField("err", err).Error("Write to serial port error")
+		return false
+	}
+
+	if writed < len(b) {
+		logger.Log().WithFields(logrus.Fields{"sent": writed, "want": len(b)}).Error("Write to serial port incomplete")
+		return false
+	}
+
+	if session.WaitReply1 > 0 {
+		// If we need a reply mark we as busy
+		session.SentTime = time.Now()
+		serialConn.session = session
+	} else {
+		// Guard time before the next session, for the coordinator radio retransmissions
+		time.Sleep(session.guardTime())
+	}
+	return true
+}
+
 func (serialConn *SerialConnection) QueueApiSession(session *SerialSession) {
 	serialConn.SessionsLock.Lock()
 	serialConn.Sessions.PushBack(session)
 	serialConn.SessionsLock.Unlock()
+	serialConn.notifyWriter()
 }
 
 func (serialConn *SerialConnection) SendApi(cmd any) error {
@@ -775,6 +839,7 @@ func NewSerial(portName string, baudRate int, isEsp8266 bool, pulseResetOnOpen b
 		Sessions:         list.New(),
 		NextHandle:       1,
 		lastUseTime:      time.Now(),
+		wake:             make(chan struct{}, 1),
 	}
 
 	return serial, serial.openPort()
