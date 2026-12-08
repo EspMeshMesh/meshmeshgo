@@ -265,9 +265,14 @@ type UnicastRequest struct {
 
 const multipathRequest uint8 = 118
 
+// MultiPathRequest is the serial CMD_MULTIPATH_SEND frame (0x76). Since
+// espmeshmesh 1.6 (9845e6b, "added apisocket feature") the coordinator expects
+// a 2-byte little-endian port between the target and the path length:
+// 76 AAAAAAAA BBBB CC DDDDDDDD... DDDDDDDD payload
 type MultiPathRequest struct {
 	Id      uint8      `struct:"uint8"`
 	Target  MeshNodeId `struct:"uint32"`
+	Port    uint16     `struct:"uint16"`
 	PathLen uint8      `struct:"uint8"`
 	Path    []uint32   `struct:"[]uint32,sizefrom=PathLen"`
 	Payload []byte     `struct:"[]byte"`
@@ -490,14 +495,14 @@ func (frame *ApiFrame) AwaitedReply() (uint8, uint8, error) {
 				return frame.awaitedReplyBytes(5)
 			}
 		case multipathRequest:
-			if len(frame.data) < 6 {
+			if len(frame.data) < 8 {
 				return 0, 0, errors.New("invalid multipath frame")
 			} else {
-				pathLen := frame.data[5]
-				if len(frame.data) < 6+4*int(pathLen) {
+				pathLen := frame.data[7]
+				if len(frame.data) < 8+4*int(pathLen) {
 					return 0, 0, errors.New("invalid multipath frame")
 				} else {
-					return frame.awaitedReplyBytes(6 + 4*uint16(pathLen))
+					return frame.awaitedReplyBytes(8 + 4*uint16(pathLen))
 				}
 			}
 		default:
