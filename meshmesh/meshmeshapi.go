@@ -21,6 +21,72 @@ import (
 const defaultSessionMaxTimeoutMs = 500
 const maxSerialInputBuffer = 8192
 
+// Opening many USB-UART adapters toggles DTR/RTS and resets the ESP32.
+// Drain boot junk, then retry the first handshake without reopening the port
+// (reopen would pulse DTR/RTS again and restart the boot loop).
+const (
+	serialBootDrainMaxWait = 2 * time.Second
+	serialBootIdleTime     = 150 * time.Millisecond
+	serialInitMaxAttempts  = 5
+	serialInitRetryWait    = 300 * time.Millisecond
+)
+
+type serialDrainer interface {
+	Read(p []byte) (int, error)
+	SetReadTimeout(t time.Duration) error
+	ResetInputBuffer() error
+}
+
+func drainUntilIdle(port serialDrainer, maxWait, idle time.Duration) int {
+	if port == nil {
+		return 0
+	}
+
+	deadline := time.Now().Add(maxWait)
+	lastData := time.Now()
+	buf := make([]byte, 512)
+	drained := 0
+
+	_ = port.SetReadTimeout(idle)
+	for time.Now().Before(deadline) {
+		n, err := port.Read(buf)
+		if err != nil {
+			break
+		}
+		if n > 0 {
+			drained += n
+			lastData = time.Now()
+			continue
+		}
+		if time.Since(lastData) >= idle {
+			break
+		}
+	}
+	_ = port.ResetInputBuffer()
+	return drained
+}
+
+func retryInitCommand(attempts int, wait time.Duration, cmd func() error, betweenAttempts func()) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		lastErr = cmd()
+		if lastErr == nil {
+			return nil
+		}
+		if attempt < attempts {
+			if betweenAttempts != nil {
+				betweenAttempts()
+			}
+			time.Sleep(wait)
+		}
+	}
+	return lastErr
+}
+
 type SerialSession struct {
 	Request      *ApiFrame
 	Reply        *ApiFrame
@@ -476,17 +542,53 @@ func (serialConn *SerialConnection) pulseReset() error {
 	return nil
 }
 
+func (serialConn *SerialConnection) releaseResetLines() {
+	if serialConn.port == nil {
+		return
+	}
+	if err := serialConn.port.SetRTS(false); err != nil {
+		logger.Log().WithError(err).Debug("SerialConnection.openPort: SetRTS(false) failed")
+	}
+	if err := serialConn.port.SetDTR(false); err != nil {
+		logger.Log().WithError(err).Debug("SerialConnection.openPort: SetDTR(false) failed")
+	}
+}
+
+func (serialConn *SerialConnection) handshakeEcho() error {
+	attempt := 0
+	return retryInitCommand(serialInitMaxAttempts, serialInitRetryWait, func() error {
+		attempt++
+		reply, err := serialConn.SendReceiveApi(EchoApiRequest{Echo: "CIAO"})
+		if err != nil {
+			logger.Log().WithError(err).WithField("attempt", attempt).Warn("SerialConnection.openPort: echo handshake failed")
+			return err
+		}
+		echo, ok := reply.(EchoApiReply)
+		if !ok {
+			err = errors.New("invalid echo reply type")
+			logger.Log().WithError(err).WithField("attempt", attempt).Warn("SerialConnection.openPort: echo handshake failed")
+			return err
+		}
+		if echo.Echo != "CIAO" {
+			err = errors.New("invalid echo reply")
+			logger.Log().WithError(err).WithField("attempt", attempt).Warn("SerialConnection.openPort: echo handshake failed")
+			return err
+		}
+		if attempt > 1 {
+			logger.Log().WithField("attempt", attempt).Info("SerialConnection.openPort: echo handshake succeeded after retry")
+		}
+		return nil
+	}, func() {
+		if serialConn.port != nil {
+			_ = serialConn.port.ResetInputBuffer()
+		}
+	})
+}
+
 func (serialConn *SerialConnection) openPort() error {
 	if serialConn.isPortOpen {
 		logger.Log().Info("SerialConnection.openPort: port already open")
 		return errors.New("port already open")
-	}
-
-	if serialConn.pulseResetOnOpen {
-		logger.Log().Info("SerialConnection.openPort: pulse reset started")
-		if err := serialConn.pulseReset(); err != nil {
-			logger.Log().WithError(err).Warn("SerialConnection.openPort: pulse reset failed")
-		}
 	}
 
 	var err error
@@ -496,24 +598,29 @@ func (serialConn *SerialConnection) openPort() error {
 		return err
 	}
 
+	if serialConn.pulseResetOnOpen {
+		logger.Log().Info("SerialConnection.openPort: pulse reset started")
+		if err := serialConn.pulseReset(); err != nil {
+			logger.Log().WithError(err).Warn("SerialConnection.openPort: pulse reset failed")
+		}
+	} else {
+		// Leave the chip in run mode. Open() often asserts DTR/RTS and resets ESP32.
+		serialConn.releaseResetLines()
+	}
+
+	drained := drainUntilIdle(serialConn.port, serialBootDrainMaxWait, serialBootIdleTime)
+	if drained > 0 {
+		logger.Log().WithField("bytes", drained).Info("SerialConnection.openPort: drained boot data after port open")
+	}
+
 	serialConn.isPortOpen = true
 
 	go serialConn.Write()
 	go serialConn.Read()
 
-	reply1, err := serialConn.SendReceiveApi(EchoApiRequest{Echo: "CIAO"})
-	if err != nil {
+	if err := serialConn.handshakeEcho(); err != nil {
 		serialConn.closePort()
 		return err
-	}
-	echo, ok := reply1.(EchoApiReply)
-	if !ok {
-		serialConn.closePort()
-		return errors.New("invalid echo reply type")
-	}
-	if echo.Echo != "CIAO" {
-		serialConn.closePort()
-		return errors.New("invalid echo reply")
 	}
 
 	reply2, err := serialConn.SendReceiveApi(NodeIdApiRequest{})
