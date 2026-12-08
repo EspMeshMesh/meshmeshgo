@@ -20,10 +20,17 @@ func (m *MultiSocketServer) PrintStats() {
 
 func (m *MultiSocketServer) ShutdownServer(addr MeshNodeId) {
 	m.closeUdpOtaProxy(addr)
+	// ShutDown removes the server from m.Servers through listenerClosed, so
+	// collect first: ranging over the slice while it shrinks skipped the OTA
+	// server, which then blocked the node's servers from being recreated.
+	toClose := make([]*SocketServer, 0, 2)
 	for _, server := range m.Servers {
 		if server.Address == addr {
-			server.ShutDown()
+			toClose = append(toClose, server)
 		}
+	}
+	for _, server := range toClose {
+		server.ShutDown()
 	}
 }
 
