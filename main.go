@@ -251,6 +251,8 @@ func main() {
 		BindPort:        config.BindPort,
 		BasePortOffset:  config.BasePortOffset,
 		SizeOfPortsPool: config.SizeOfPortsPool,
+		OtaUdpMode:      config.OtaUdpMode,
+		OtaUdpGuardMs:   config.OtaUdpGuardMs,
 	})
 	multiSocketServer.StarPathProtocol(starPath)
 

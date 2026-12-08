@@ -27,6 +27,8 @@ type Config struct {
 	BasePortOffset     int    `json:"BasePortOffset"`
 	SizeOfPortsPool    int    `json:"SizeOfPortsPool"`
 	EnableZeroconf     bool   `json:"EnableZeroconf"`
+	OtaUdpMode         string `json:"OtaUdpMode"`
+	OtaUdpGuardMs      int    `json:"OtaUdpGuardMs"`
 }
 
 func NewConfig() (*Config, error) {
@@ -47,6 +49,8 @@ func NewConfig() (*Config, error) {
 		SerialResetOnInit:  false,
 		EnableZeroconf:     false,
 		DataFolder:         "",
+		OtaUdpMode:         "force",
+		OtaUdpGuardMs:      0,
 	}
 
 	app := &cli.App{
@@ -137,6 +141,18 @@ func NewConfig() (*Config, error) {
 				Value:       config.EnableZeroconf,
 				Usage:       "Enable zeroconf",
 				Destination: &config.EnableZeroconf,
+			},
+			&cli.StringFlag{
+				Name:        "ota_udp_mode",
+				Value:       config.OtaUdpMode,
+				Usage:       "ESPHome OTA UDP data phase over multipath: force (hold the first TCP reply so espota2 picks UDP), auto (espota2 decides) or off (TCP only)",
+				Destination: &config.OtaUdpMode,
+			},
+			&cli.IntFlag{
+				Name:        "ota_udp_guard_ms",
+				Value:       config.OtaUdpGuardMs,
+				Usage:       "Serial guard time after each OTA UDP datagram in ms (0 = 5 ms ESP32 / 20 ms ESP8266 coordinator)",
+				Destination: &config.OtaUdpGuardMs,
 			},
 			&cli.StringFlag{
 				Name:        "data_folder",
