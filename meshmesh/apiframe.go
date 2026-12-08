@@ -255,9 +255,15 @@ const protoPresentationRxApiReply uint8 = 69
 
 const connectedUnicastRequest uint8 = 114
 
+// UnicastRequest is the serial CMD_UNICAST_SEND frame (0x72). Since espmeshmesh
+// 1.6 (9845e6b, "added apisocket feature") the coordinator expects a 2-byte
+// little-endian port between the target and the payload:
+// 72 AAAAAAAA BBBB payload
+// Port 0 selects UNICAST_DEFAULT_PORT on the coordinator.
 type UnicastRequest struct {
 	Id      uint8      `struct:"uint8"`
 	Target  MeshNodeId `struct:"uint32"`
+	Port    uint16     `struct:"uint16"`
 	Payload []byte     `struct:"[]byte"`
 }
 
@@ -489,10 +495,10 @@ func (frame *ApiFrame) AwaitedReply() (uint8, uint8, error) {
 	} else {
 		switch frame.data[0] {
 		case connectedUnicastRequest:
-			if len(frame.data) < 6 {
+			if len(frame.data) < 8 {
 				return 0, 0, errors.New("invalid unicast frame")
 			} else {
-				return frame.awaitedReplyBytes(5)
+				return frame.awaitedReplyBytes(7)
 			}
 		case multipathRequest:
 			if len(frame.data) < 8 {
