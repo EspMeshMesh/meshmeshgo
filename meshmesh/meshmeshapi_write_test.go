@@ -3,6 +3,7 @@ package meshmesh
 import (
 	"container/list"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ type fakeWritePort struct {
 	serial.Port
 	mu     sync.Mutex
 	writes []time.Time
+	drains int
 }
 
 func (f *fakeWritePort) Write(p []byte) (int, error) {
@@ -21,6 +23,13 @@ func (f *fakeWritePort) Write(p []byte) (int, error) {
 	defer f.mu.Unlock()
 	f.writes = append(f.writes, time.Now())
 	return len(p), nil
+}
+
+func (f *fakeWritePort) Drain() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drains++
+	return nil
 }
 
 func newTestSerialConn(port serial.Port) *SerialConnection {
@@ -111,5 +120,61 @@ func TestUnsolicitedFrameDispatchedWhileReplyPending(t *testing.T) {
 	}
 	if c.session != pending {
 		t.Fatal("pending session must stay")
+	}
+}
+
+// partialWritePort accepts at most chunk bytes per call and returns EINTR once,
+// as a blocking tty write interrupted by a signal (Go preemption) does.
+type partialWritePort struct {
+	serial.Port
+	chunk  int
+	eintr  bool
+	data   []byte
+	drains int
+}
+
+func (p *partialWritePort) Write(b []byte) (int, error) {
+	if !p.eintr {
+		p.eintr = true
+		return 0, syscall.EINTR
+	}
+	n := min(len(b), p.chunk)
+	p.data = append(p.data, b[:n]...)
+	return n, nil
+}
+
+func (p *partialWritePort) Drain() error { p.drains++; return nil }
+
+func TestWriterCompletesPartialWrites(t *testing.T) {
+	port := &partialWritePort{chunk: 27}
+	c := newTestSerialConn(port)
+	written := 0
+	queueFrames(t, c, 1, 1, &written)
+	f, _ := NewApiFrameFromStruct(MultiPathRequest{Id: multipathRequest, Target: 0x00B56EC4, Port: 0xA7, Payload: []byte{0}}, DirectProtocol, 0, nil)
+	want := f.Output()
+	if !c.writeNext() {
+		t.Fatal("writeNext failed on partial writes")
+	}
+	if string(port.data) != string(want) {
+		t.Fatalf("written %x want %x", port.data, want)
+	}
+	if written != 1 {
+		t.Fatalf("OnWritten called %d times", written)
+	}
+	if port.drains != 1 {
+		t.Fatalf("expected a drain for a guarded session, got %d", port.drains)
+	}
+}
+
+func TestWriterNoDrainForDefaultSessions(t *testing.T) {
+	port := &fakeWritePort{}
+	c := newTestSerialConn(port)
+	written := 0
+	queueFrames(t, c, 1, 0, &written)
+	if !c.writeNext() {
+		t.Fatal("writeNext failed")
+	}
+	if port.drains != 0 {
+		t.Fatalf("unexpected drain for default session")
 	}
 }

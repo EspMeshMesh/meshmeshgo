@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-restruct/restruct"
@@ -28,6 +29,9 @@ const defaultSerialGuardTime = 50 * time.Millisecond
 // serialIdlePoll is how long the writer waits for new work when the queue is empty
 // or a reply is pending; QueueApiSession and replies wake it earlier.
 const serialIdlePoll = 50 * time.Millisecond
+
+// serialWriteMaxStalls bounds consecutive zero-byte writes before giving up
+const serialWriteMaxStalls = 100
 const maxSerialInputBuffer = 8192
 
 // Opening many USB-UART adapters toggles DTR/RTS and resets the ESP32 via the
@@ -485,16 +489,19 @@ func (serialConn *SerialConnection) writeNext() bool {
 		logger.Log().WithFields(logrus.Fields{"len": len(b), "data": hex.EncodeToString(b[0:min(len(b), 32)])}).Trace("To serial")
 	}
 
-	writed, err := serialConn.port.Write(b)
+	writed, err := serialConn.writeAll(b)
+	if err == nil && session.GuardMs > 0 {
+		// Fast-path sessions (UDP OTA) pace on the real line rate: wait until the
+		// frame left the UART, so the guard starts after the last byte and the
+		// kernel tty buffer never hides a backlog from the caller's queue bound.
+		if derr := serialConn.port.Drain(); derr != nil {
+			logger.Log().WithField("err", derr).Debug("Serial drain failed")
+		}
+	}
 	session.written()
 
 	if err != nil {
-		logger.Log().WithField("err", err).Error("Write to serial port error")
-		return false
-	}
-
-	if writed < len(b) {
-		logger.Log().WithFields(logrus.Fields{"sent": writed, "want": len(b)}).Error("Write to serial port incomplete")
+		logger.Log().WithFields(logrus.Fields{"err": err, "sent": writed, "want": len(b)}).Error("Write to serial port error")
 		return false
 	}
 
@@ -507,6 +514,35 @@ func (serialConn *SerialConnection) writeNext() bool {
 		time.Sleep(session.guardTime())
 	}
 	return true
+}
+
+// writeAll writes the whole frame. A blocking tty write can return early (a
+// signal such as Go's async preemption interrupts it), so short writes and
+// EINTR are retried; a write that makes no progress several times is an error.
+func (serialConn *SerialConnection) writeAll(b []byte) (int, error) {
+	total := 0
+	stalls := 0
+	for total < len(b) {
+		n, err := serialConn.port.Write(b[total:])
+		total += n
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) {
+				err = nil
+			} else {
+				return total, err
+			}
+		}
+		if n == 0 {
+			stalls++
+			if stalls > serialWriteMaxStalls {
+				return total, fmt.Errorf("serial write stalled after %d of %d bytes", total, len(b))
+			}
+			time.Sleep(time.Millisecond)
+		} else {
+			stalls = 0
+		}
+	}
+	return total, nil
 }
 
 func (serialConn *SerialConnection) QueueApiSession(session *SerialSession) {
